@@ -161,7 +161,8 @@ try {
     }
     mysqli_stmt_close($stmt_file);
 
-    $content = docx_extract_formatted_content($word_xml, $image_tags);
+    $block_placeholders = [];
+    $content = docx_extract_formatted_content($word_xml, $image_tags, $word_folder, $block_placeholders);
     $content = preg_replace('/Materi\s+[0-9]+\s*:.*?(?=Soal\s*:\s*[0-9]+\))/is', ' ', $content);
 
     $explflag = get_numerics($content);
@@ -247,6 +248,9 @@ try {
             $val_option = str_replace("\n", "<br>", $val_option);
             $val_option = preg_replace('/^(?:<br>[ \r\n]*)+|(?:[ \r\n\t]*<br>)+$/i', '', $val_option);
             $val_option = str_replace("\t", "&nbsp;&nbsp;&nbsp;&nbsp;", $val_option);
+            if (!empty($block_placeholders)) {
+                $val_option = strtr($val_option, $block_placeholders);
+            }
             $val_option = docx_balance_inline_tags($val_option);
         }
         unset($val_option);
@@ -425,7 +429,7 @@ function rrmdir($dir)
     }
 }
 
-function docx_extract_formatted_content($word_xml, $image_tags)
+function docx_extract_formatted_content($word_xml, $image_tags, $word_folder = '', &$block_placeholders = [])
 {
     $dom = new DOMDocument();
     $prev = libxml_use_internal_errors(true);
@@ -442,62 +446,322 @@ function docx_extract_formatted_content($word_xml, $image_tags)
     $xpath->registerNamespace('a', 'http://schemas.openxmlformats.org/drawingml/2006/main');
     $xpath->registerNamespace('r', 'http://schemas.openxmlformats.org/officeDocument/2006/relationships');
 
-    $paragraphs = $xpath->query('//w:body//w:p');
+    $numbering_map = docx_load_numbering_map($word_folder);
+
+    $bodyNodes = $xpath->query('//w:body');
+    if (!$bodyNodes || $bodyNodes->length === 0) {
+        return '';
+    }
+    $body = $bodyNodes->item(0);
+
     $lines = [];
+    $openList = null; // ['numId' => ..., 'ilvl' => ..., 'tag' => 'ul'|'ol', 'typeAttr' => ..., 'items' => []]
 
-    foreach ($paragraphs as $p) {
-        $runs = $xpath->query('.//w:r', $p);
-        $segments = [];
+    $flushList = function () use (&$openList, &$lines, &$block_placeholders) {
+        if ($openList === null || empty($openList['items'])) {
+            $openList = null;
+            return;
+        }
+        $tag = $openList['tag'];
+        $typeAttr = $openList['typeAttr'];
+        $html = '<' . $tag . $typeAttr . ' style="margin:4px 0 4px 18px;padding-left:18px;">';
+        foreach ($openList['items'] as $itemHtml) {
+            $html .= '<li>' . $itemHtml . '</li>';
+        }
+        $html .= '</' . $tag . '>';
+        $key = '___DOCX_BLOCK_' . count($block_placeholders) . '___';
+        $block_placeholders[$key] = $html;
+        $lines[] = $key;
+        $openList = null;
+    };
 
-        foreach ($runs as $r) {
-            $fmt = docx_read_run_format($xpath, $r);
-            $part = '';
+    foreach ($body->childNodes as $node) {
+        if ($node->nodeType !== XML_ELEMENT_NODE) {
+            continue;
+        }
+        $local = $node->localName;
+        if ($local === 'p') {
+            $line = docx_render_paragraph($xpath, $node, $image_tags);
+            $numInfo = docx_read_paragraph_num($xpath, $node, $numbering_map);
 
-            foreach ($r->childNodes as $child) {
-                if ($child->nodeType !== XML_ELEMENT_NODE) {
-                    continue;
+            // Jangan bungkus baris penanda struktural (Soal:N), A:-E:, Kunci:, Audio:) ke dalam <ul>/<ol>
+            $plainStart = ltrim(strip_tags($line));
+            $isMarker = (bool) preg_match('/^(?:Soal\s*:\s*[0-9]+\)|[A-E]:|Kunci\s*:|Audio\s*:)/i', $plainStart);
+
+            if ($numInfo !== null && !$isMarker && trim(strip_tags($line)) !== '') {
+                $itemHtml = str_replace("\n", "<br>", trim($line));
+                $itemHtml = str_replace("\t", "&nbsp;&nbsp;&nbsp;&nbsp;", $itemHtml);
+                $itemHtml = str_replace("'", "&#39;", $itemHtml);
+
+                if ($openList !== null && $openList['numId'] === $numInfo['numId'] && $openList['ilvl'] === $numInfo['ilvl']) {
+                    $openList['items'][] = $itemHtml;
+                } else {
+                    $flushList();
+                    $openList = [
+                        'numId' => $numInfo['numId'],
+                        'ilvl' => $numInfo['ilvl'],
+                        'tag' => $numInfo['tag'],
+                        'typeAttr' => $numInfo['typeAttr'],
+                        'items' => [$itemHtml]
+                    ];
                 }
-                $local = $child->localName;
-                if ($local === 't') {
-                    $part .= docx_escape_text_keep_safe_tags($child->textContent);
-                } elseif ($local === 'tab') {
-                    $part .= "\t";
-                } elseif ($local === 'br' || $local === 'cr') {
-                    $part .= "\n";
-                } elseif ($local === 'drawing' || $local === 'pict') {
-                    $blips = $xpath->query('.//a:blip', $child);
-                    foreach ($blips as $blip) {
-                        $embed = $blip->getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'embed');
-                        if ($embed !== '' && isset($image_tags[$embed])) {
-                            $part .= $image_tags[$embed];
-                        }
+            } else {
+                $flushList();
+                $lines[] = $line;
+            }
+        } elseif ($local === 'tbl') {
+            $flushList();
+            $tblHtml = docx_render_table($xpath, $node, $image_tags);
+            if ($tblHtml !== '') {
+                $key = '___DOCX_BLOCK_' . count($block_placeholders) . '___';
+                $block_placeholders[$key] = $tblHtml;
+                $lines[] = $key;
+            }
+        }
+    }
+    $flushList();
+
+    return implode("\n", $lines);
+}
+
+function docx_render_paragraph($xpath, $pNode, $image_tags)
+{
+    $runs = $xpath->query('.//w:r', $pNode);
+    $segments = [];
+
+    foreach ($runs as $r) {
+        $fmt = docx_read_run_format($xpath, $r);
+        $part = '';
+
+        foreach ($r->childNodes as $child) {
+            if ($child->nodeType !== XML_ELEMENT_NODE) {
+                continue;
+            }
+            $local = $child->localName;
+            if ($local === 't') {
+                $part .= docx_escape_text_keep_safe_tags($child->textContent);
+            } elseif ($local === 'tab') {
+                $part .= "\t";
+            } elseif ($local === 'br' || $local === 'cr') {
+                $part .= "\n";
+            } elseif ($local === 'drawing' || $local === 'pict') {
+                $blips = $xpath->query('.//a:blip', $child);
+                foreach ($blips as $blip) {
+                    $embed = $blip->getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'embed');
+                    if ($embed !== '' && isset($image_tags[$embed])) {
+                        $part .= $image_tags[$embed];
                     }
                 }
             }
+        }
 
-            if ($part === '') {
+        if ($part === '') {
+            continue;
+        }
+
+        $lastIdx = count($segments) - 1;
+        if ($lastIdx >= 0 && $segments[$lastIdx]['fmt'] === $fmt) {
+            $segments[$lastIdx]['text'] .= $part;
+        } else {
+            $segments[] = ['fmt' => $fmt, 'text' => $part];
+        }
+    }
+
+    $line = '';
+    foreach ($segments as $seg) {
+        $line .= docx_wrap_format($seg['text'], $seg['fmt']);
+    }
+
+    // Lepaskan tag format yang menempel ketat di penanda Soal/Opsi/Kunci/Audio agar pemisahan tetap bersih
+    $line = preg_replace('/<(b|i|u)>\s*(Soal\s*:\s*[0-9]+\)|[A-E]:|Kunci\s*:|Audio\s*:)\s*<\/\1>/i', '$2', $line);
+    return $line;
+}
+
+function docx_render_table($xpath, $tblNode, $image_tags)
+{
+    $wNs = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+    $trNodes = $xpath->query('./w:tr', $tblNode);
+    if (!$trNodes || $trNodes->length === 0) {
+        return '';
+    }
+
+    $grid = [];
+    $rowIndex = 0;
+    foreach ($trNodes as $tr) {
+        $tcNodes = $xpath->query('./w:tc', $tr);
+        $colIndex = 0;
+        $grid[$rowIndex] = [];
+
+        foreach ($tcNodes as $tc) {
+            $colspan = 1;
+            $vMerge = null; // null | 'restart' | 'continue'
+
+            $tcPrList = $xpath->query('./w:tcPr', $tc);
+            if ($tcPrList && $tcPrList->length > 0) {
+                $tcPr = $tcPrList->item(0);
+                $gsList = $xpath->query('./w:gridSpan', $tcPr);
+                if ($gsList && $gsList->length > 0) {
+                    $gsVal = (int) $gsList->item(0)->getAttributeNS($wNs, 'val');
+                    if ($gsVal > 1) {
+                        $colspan = $gsVal;
+                    }
+                }
+                $vmList = $xpath->query('./w:vMerge', $tcPr);
+                if ($vmList && $vmList->length > 0) {
+                    $vmVal = strtolower((string) $vmList->item(0)->getAttributeNS($wNs, 'val'));
+                    $vMerge = ($vmVal === 'restart') ? 'restart' : 'continue';
+                }
+            }
+
+            if ($vMerge === 'continue') {
+                // Cari sel asal di baris atas pada posisi kolom yang sama untuk menambah rowspan
+                for ($rUp = $rowIndex - 1; $rUp >= 0; $rUp--) {
+                    if (isset($grid[$rUp][$colIndex]) && $grid[$rUp][$colIndex] !== null) {
+                        $grid[$rUp][$colIndex]['rowspan']++;
+                        break;
+                    }
+                }
+                $grid[$rowIndex][$colIndex] = null;
+                $colIndex += $colspan;
                 continue;
             }
 
-            $lastIdx = count($segments) - 1;
-            if ($lastIdx >= 0 && $segments[$lastIdx]['fmt'] === $fmt) {
-                $segments[$lastIdx]['text'] .= $part;
-            } else {
-                $segments[] = ['fmt' => $fmt, 'text' => $part];
+            $cellLines = [];
+            $pNodes = $xpath->query('./w:p', $tc);
+            foreach ($pNodes as $p) {
+                $cellLine = docx_render_paragraph($xpath, $p, $image_tags);
+                $cellLine = str_replace("\n", "<br>", $cellLine);
+                $cellLine = str_replace("\t", "&nbsp;&nbsp;&nbsp;&nbsp;", $cellLine);
+                $cellLine = str_replace("'", "&#39;", $cellLine);
+                $cellLines[] = trim($cellLine);
             }
-        }
+            $cellHtml = implode('<br>', $cellLines);
+            if ($cellHtml === '') {
+                $cellHtml = '&nbsp;';
+            }
 
-        $line = '';
-        foreach ($segments as $seg) {
-            $line .= docx_wrap_format($seg['text'], $seg['fmt']);
+            $grid[$rowIndex][$colIndex] = [
+                'html' => $cellHtml,
+                'colspan' => $colspan,
+                'rowspan' => 1
+            ];
+            $colIndex += $colspan;
         }
-
-        // Lepaskan tag format yang menempel ketat di penanda Soal/Opsi/Kunci/Audio agar pemisahan tetap bersih
-        $line = preg_replace('/<(b|i|u)>\s*(Soal\s*:\s*[0-9]+\)|[A-E]:|Kunci\s*:|Audio\s*:)\s*<\/\1>/i', '$2', $line);
-        $lines[] = $line;
+        $rowIndex++;
     }
 
-    return implode("\n", $lines);
+    $html = '<table class="table table-bordered" style="width:auto;max-width:100%;margin:6px 0;border-collapse:collapse;"><tbody>';
+    foreach ($grid as $row) {
+        $html .= '<tr>';
+        foreach ($row as $cell) {
+            if ($cell === null) {
+                continue;
+            }
+            $attrs = ' style="padding:4px 8px;border:1px solid #888;vertical-align:top;"';
+            if ($cell['colspan'] > 1) {
+                $attrs .= ' colspan="' . $cell['colspan'] . '"';
+            }
+            if ($cell['rowspan'] > 1) {
+                $attrs .= ' rowspan="' . $cell['rowspan'] . '"';
+            }
+            $html .= '<td' . $attrs . '>' . $cell['html'] . '</td>';
+        }
+        $html .= '</tr>';
+    }
+    $html .= '</tbody></table>';
+    return $html;
+}
+
+function docx_load_numbering_map($word_folder)
+{
+    $map = [];
+    if ($word_folder === '') {
+        return $map;
+    }
+    $numXmlPath = rtrim($word_folder, '/') . '/numbering.xml';
+    if (!is_file($numXmlPath)) {
+        return $map;
+    }
+
+    $dom = new DOMDocument();
+    $prev = libxml_use_internal_errors(true);
+    $loaded = $dom->load($numXmlPath, LIBXML_NOERROR | LIBXML_NOWARNING);
+    libxml_clear_errors();
+    libxml_use_internal_errors($prev);
+    if (!$loaded) {
+        return $map;
+    }
+
+    $wNs = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+    $xpath = new DOMXPath($dom);
+    $xpath->registerNamespace('w', $wNs);
+
+    $abstractFormats = [];
+    foreach ($xpath->query('//w:abstractNum') as $absNode) {
+        $absId = $absNode->getAttributeNS($wNs, 'abstractNumId');
+        $abstractFormats[$absId] = [];
+        foreach ($xpath->query('./w:lvl', $absNode) as $lvlNode) {
+            $ilvl = $lvlNode->getAttributeNS($wNs, 'ilvl');
+            $fmtNodes = $xpath->query('./w:numFmt', $lvlNode);
+            $fmtVal = ($fmtNodes && $fmtNodes->length > 0)
+                ? strtolower((string) $fmtNodes->item(0)->getAttributeNS($wNs, 'val'))
+                : 'decimal';
+            $abstractFormats[$absId][$ilvl] = $fmtVal;
+        }
+    }
+
+    foreach ($xpath->query('//w:num') as $numNode) {
+        $numId = $numNode->getAttributeNS($wNs, 'numId');
+        $absRef = $xpath->query('./w:abstractNumId', $numNode);
+        if ($absRef && $absRef->length > 0) {
+            $absId = $absRef->item(0)->getAttributeNS($wNs, 'val');
+            if (isset($abstractFormats[$absId])) {
+                $map[$numId] = $abstractFormats[$absId];
+            }
+        }
+    }
+
+    return $map;
+}
+
+function docx_read_paragraph_num($xpath, $pNode, $numbering_map)
+{
+    $wNs = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+    $numPrList = $xpath->query('./w:pPr/w:numPr', $pNode);
+    if (!$numPrList || $numPrList->length === 0) {
+        return null;
+    }
+    $numPr = $numPrList->item(0);
+    $numIdNodes = $xpath->query('./w:numId', $numPr);
+    if (!$numIdNodes || $numIdNodes->length === 0) {
+        return null;
+    }
+    $numId = (string) $numIdNodes->item(0)->getAttributeNS($wNs, 'val');
+    if ($numId === '' || $numId === '0') {
+        return null;
+    }
+
+    $ilvlNodes = $xpath->query('./w:ilvl', $numPr);
+    $ilvl = ($ilvlNodes && $ilvlNodes->length > 0)
+        ? (string) $ilvlNodes->item(0)->getAttributeNS($wNs, 'val')
+        : '0';
+
+    $numFmt = isset($numbering_map[$numId][$ilvl]) ? $numbering_map[$numId][$ilvl] : 'bullet';
+
+    switch ($numFmt) {
+        case 'decimal':
+            return ['numId' => $numId, 'ilvl' => $ilvl, 'tag' => 'ol', 'typeAttr' => ' type="1"'];
+        case 'lowerletter':
+            return ['numId' => $numId, 'ilvl' => $ilvl, 'tag' => 'ol', 'typeAttr' => ' type="a"'];
+        case 'upperletter':
+            return ['numId' => $numId, 'ilvl' => $ilvl, 'tag' => 'ol', 'typeAttr' => ' type="A"'];
+        case 'lowerroman':
+            return ['numId' => $numId, 'ilvl' => $ilvl, 'tag' => 'ol', 'typeAttr' => ' type="i"'];
+        case 'upperroman':
+            return ['numId' => $numId, 'ilvl' => $ilvl, 'tag' => 'ol', 'typeAttr' => ' type="I"'];
+        default:
+            return ['numId' => $numId, 'ilvl' => $ilvl, 'tag' => 'ul', 'typeAttr' => ''];
+    }
 }
 
 function docx_read_run_format($xpath, $runNode)
