@@ -112,6 +112,7 @@ defined('APLIKASI') or exit('Anda tidak dizinkan mengakses langsung script ini!'
     </div>
 </div>
 <?php include("form_jadwal_susulan.php"); ?>
+<?php include("form_jadwal_format.php"); ?>
 <div class='row'>
     <div class='col-md-12'>
         <div class='box box-solid'>
@@ -119,6 +120,8 @@ defined('APLIKASI') or exit('Anda tidak dizinkan mengakses langsung script ini!'
                 <h3 class='box-title'><i class="fas fa-envelope-open-text    "></i> Aktifasi Ujian</h3>
                 <div class='box-tools pull-right '>
                     <?php if ($setting['server'] == 'pusat') : ?>
+                        <button class='btn btn-sm btn-flat btn-warning' data-toggle='modal' data-backdrop='static' data-target='#modalFormatJadwal'><i class='fas fa-layer-group'></i> <span class='hidden-xs'>Format Jadwal</span></button>
+                        <button class='btn btn-sm btn-flat btn-info' data-toggle='modal' data-backdrop='static' data-target='#modalJadwalCepat'><i class='fas fa-bolt'></i> <span class='hidden-xs'>Jadwal Cepat</span></button>
                         <button class='btn btn-sm btn-flat btn-primary' data-toggle='modal' data-backdrop='static' data-target='#tambahjadwalsusulan'><i class='glyphicon glyphicon-plus'></i> <span class='hidden-xs'>Tambah Jadwal Susulan</span></button>
                         <button class='btn btn-sm btn-flat btn-success' data-toggle='modal' data-backdrop='static' data-target='#tambahjadwal'><i class='glyphicon glyphicon-plus'></i> <span class='hidden-xs'>Tambah Jadwal</span></button>
                     <?php endif ?>

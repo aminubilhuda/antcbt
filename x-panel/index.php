@@ -517,7 +517,7 @@ endif;
 			$('.alert-dismissible').fadeTo(2000, 500).slideUp(500, function() {
 				$('.alert-dismissible').alert('close');
 			});
-			$('.select2').select2();
+			$('select.select2').select2();
 
 			$('input:checkbox[name=masuksemua]').click(function() {
 				if ($(this).is(':checked'))
