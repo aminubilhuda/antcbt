@@ -83,7 +83,7 @@ try {
     }
 
     $question_split = "/Soal\s*:\s*[0-9]+\)/i";
-    $option_split   = "/[A-E]:/";
+    $option_split   = "/(?:^[ \t]*|(?<=[\r\n\t])|(?<=  )|(?<=<b>)|(?<=<i>)|(?<=<u>))[A-E]:/m";
     $correct_split  = "/Kunci\s*:/i";
     $audio_split    = "/Audio\s*:/i";
 
@@ -245,13 +245,16 @@ try {
             } else {
                 $val_option = trim($val_option, " \t\r\n");
             }
+            $val_option = preg_replace_callback('/^( {2,})/m', function ($m) {
+                return str_repeat('&nbsp;', strlen($m[1]));
+            }, $val_option);
             $val_option = str_replace("\n", "<br>", $val_option);
-            $val_option = preg_replace('/^(?:<br>[ \r\n]*)+|(?:[ \r\n\t]*<br>)+$/i', '', $val_option);
             $val_option = str_replace("\t", "&nbsp;&nbsp;&nbsp;&nbsp;", $val_option);
             if (!empty($block_placeholders)) {
                 $val_option = strtr($val_option, $block_placeholders);
             }
             $val_option = docx_balance_inline_tags($val_option);
+            $val_option = preg_replace('/^(?:<br>[ \r\n]*)+|(?:[ \r\n\t]*<br>)+$/i', '', $val_option);
         }
         unset($val_option);
 
@@ -836,12 +839,7 @@ function docx_wrap_format($text, $fmt)
 
 function docx_escape_text_keep_safe_tags($text)
 {
-    $escaped = htmlspecialchars($text, ENT_NOQUOTES, 'UTF-8');
-    // Izinkan tag <br> yang ditulis manual di Word
-    $escaped = preg_replace('/&lt;br\s*\/?&gt;/i', '<br>', $escaped);
-    // Izinkan tag format berpasangan (<b>...</b>, <i>...</i>, <u>...</u>, dll.) yang memang berisi teks
-    $escaped = preg_replace('/&lt;(b|i|u|strong|em|sup|sub)&gt;(.+?)&lt;\/\1&gt;/is', '<$1>$2</$1>', $escaped);
-    return $escaped;
+    return htmlspecialchars($text, ENT_NOQUOTES, 'UTF-8');
 }
 
 function docx_balance_inline_tags($html)
