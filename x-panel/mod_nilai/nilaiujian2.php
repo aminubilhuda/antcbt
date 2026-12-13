@@ -4,19 +4,18 @@ defined('APLIKASI') or exit('Anda tidak dizinkan mengakses langsung script ini!'
 <?php if ($ac == '') : ?>
     <?php
 
-    if (empty($_GET['kelas'])) {
-        $id_kelas = "";
-        $sqlkelas = "";
-    } else {
-        $id_kelas = $_GET['kelas'];
-        $sqlkelas = " and a.id_kelas ='" . $_GET['kelas'] . "'";
-    }
-    if (empty($_GET['id'])) {
-        $id_mapel = "";
-    } else {
-        $id_mapel = $_GET['id'];
-    }
+    $id_kelas = isset($_GET['kelas']) && is_string($_GET['kelas']) ? $_GET['kelas'] : '';
+    $id_mapel = filter_input(INPUT_GET, 'id', FILTER_VALIDATE_INT, array('options' => array('min_range' => 1))) ?: 0;
+    $sqlkelas = $id_kelas === '' ? '' : " AND a.id_kelas='" . mysqli_real_escape_string($koneksi, $id_kelas) . "'";
     $mapel = mysqli_fetch_array(mysqli_query($koneksi, "SELECT * FROM mapel where id_mapel='$id_mapel' "));
+    $calonPemulihan = array();
+    if (($pengawas['level'] ?? '') === 'admin' && $mapel && $id_kelas !== '') {
+        require_once __DIR__ . '/../../config/functions.ujian.php';
+        $calonPemulihan = daftarNilaiYangBisaDipulihkan($koneksi, $id_mapel, $id_kelas, $datetime);
+        if ($calonPemulihan && empty($_SESSION['token_pemulihan_nilai'])) {
+            $_SESSION['token_pemulihan_nilai'] = bin2hex(random_bytes(32));
+        }
+    }
 
     ?>
     <div class='row'>
@@ -66,11 +65,22 @@ defined('APLIKASI') or exit('Anda tidak dizinkan mengakses langsung script ini!'
                                 $('#cari_nilai').click(function() {
                                     var kelas = $('.kelas').val();
                                     var ujian = $('.ujian').val();
-                                    location.replace("?pg=nilaiujian&kelas=" + kelas + "&id=" + ujian);
+                                    location.replace("?pg=nilaiujian&kelas=" + encodeURIComponent(kelas) + "&id=" + encodeURIComponent(ujian));
                                 }); //ke url
                             </script>
 
                         </div>
+                        <?php if ($calonPemulihan) : ?>
+                            <div class="col-md-3">
+                                <button type="button" id="pulihkan_nilai" class="btn btn-warning"
+                                    data-mapel="<?= $id_mapel ?>"
+                                    data-kelas="<?= htmlspecialchars($id_kelas, ENT_QUOTES, 'UTF-8') ?>"
+                                    data-ids="<?= htmlspecialchars(json_encode(array_keys($calonPemulihan)), ENT_QUOTES, 'UTF-8') ?>"
+                                    data-token="<?= $_SESSION['token_pemulihan_nilai'] ?>">
+                                    <i class="fa fa-check"></i> Pulihkan Nilai (<?= count($calonPemulihan) ?>)
+                                </button>
+                            </div>
+                        <?php endif; ?>
                         <!-- mryes -->
                     </div>
                     <div id="tablenilai" class='table-responsive'>
@@ -90,33 +100,27 @@ defined('APLIKASI') or exit('Anda tidak dizinkan mengakses langsung script ini!'
                                 </tr>
                             </thead>
                             <tbody>
-                                <?php $siswaQ = mysqli_query($koneksi, "SELECT * FROM siswa a join nilai b on a.id_siswa=b.id_siswa where b.id_mapel='$id_mapel'" . $sqlkelas); ?>
+                                <?php $siswaQ = mysqli_query($koneksi, "SELECT a.no_peserta, a.nama, a.id_kelas, b.* FROM siswa a JOIN nilai b ON a.id_siswa=b.id_siswa WHERE b.id_mapel='$id_mapel'" . $sqlkelas); ?>
                                 <?php while ($siswa = mysqli_fetch_array($siswaQ)) : ?>
                                     <?php
                                     $no++;
                                     $ket = '';
                                     $esai =  $jawaban = $skor = $total = '--';
                                     $selisih = 0;
-                                    //$kelas = mysqli_fetch_array(mysqli_query($koneksi, "SELECT * FROM kelas WHERE id_kelas='$id_kelas'"));
-                                    $nilaiQ = mysqli_query($koneksi, "SELECT * FROM nilai WHERE id_mapel='$id_mapel' AND id_siswa='$siswa[id_siswa]'");
-                                    $nilaiC = mysqli_num_rows($nilaiQ);
-                                    $nilai = mysqli_fetch_array($nilaiQ);
-                                    if ($nilaiC <> 0) :
-                                        $selisih = '';
-                                        if ($nilai['ujian_mulai'] <> '' and $nilai['ujian_selesai'] <> '') :
-                                            $selisih = strtotime($nilai['ujian_selesai']) - strtotime($nilai['ujian_mulai']);
-
-                                            $esai = "$nilai[nilai_esai]";
-                                            $jawaban = "<small class='label bg-green'>$nilai[jml_benar] <i class='fa fa-check'></i></small>  <small class='label bg-red'>$nilai[jml_salah] <i class='fa fa-times'></i></small>";
-                                            $skor = number_format($nilai['skor'], 2, '.', '');
-                                            $total = "<small class='label bg-blue'>" . number_format($nilai['total'], 2, '.', '') . "</small>";
-                                            $ket = "";
-                                        elseif ($nilai['ujian_mulai'] <> '' and $nilai['ujian_selesai'] == '') :
-                                            $selisih = strtotime($nilai['ujian_berlangsung']) - strtotime($nilai['ujian_mulai']);
-
-                                            $ket = "<i class='fa fa-spin fa-spinner' title='Sedang ujian'></i>";
-                                            $skor = $total = '--';
-                                        endif;
+                                    $nilai = $siswa;
+                                    if ($nilai['ujian_mulai'] <> '' and $nilai['ujian_selesai'] <> '') :
+                                        $selisih = strtotime($nilai['ujian_selesai']) - strtotime($nilai['ujian_mulai']);
+                                        $esai = "$nilai[nilai_esai]";
+                                        $jawaban = "<small class='label bg-green'>$nilai[jml_benar] <i class='fa fa-check'></i></small>  <small class='label bg-red'>$nilai[jml_salah] <i class='fa fa-times'></i></small>";
+                                        $skor = number_format($nilai['skor'], 2, '.', '');
+                                        $total = "<small class='label bg-blue'>" . number_format($nilai['total'], 2, '.', '') . "</small>";
+                                    elseif ($nilai['ujian_mulai'] <> '' and $nilai['ujian_selesai'] == '') :
+                                        if ($nilai['ujian_berlangsung']) {
+                                            $selisih = max(0, strtotime($nilai['ujian_berlangsung']) - strtotime($nilai['ujian_mulai']));
+                                        }
+                                        $ket = isset($calonPemulihan[$nilai['id_nilai']])
+                                            ? "<span class='label label-warning'>Belum difinalisasi</span>"
+                                            : "<i class='fa fa-spin fa-spinner' title='Sedang ujian'></i>";
                                     endif;
                                     ?>
                                     <tr>
@@ -130,13 +134,13 @@ defined('APLIKASI') or exit('Anda tidak dizinkan mengakses langsung script ini!'
                                         <td><?= $esai ?></td>
                                         <td><?= $total ?></td>
                                         <td>
-                                            <?php if ($nilai['skor'] <> "") : ?>
+                                            <?php if ($nilai['ujian_selesai'] <> '' && $nilai['skor'] <> "") : ?>
                                                 <?php
 
                                                 if ($nilai['jawaban'] <> "") :
                                                     $ket = '';
                                                     $link = "?pg=" . $pg . "&ac=esai&id=" . $_GET['id'] . "&ids=" . $siswa['id_siswa'];
-                                                    $link2 = "?pg=" . $pg . "&ac=jawaban&id=" . $_GET['id'] .  "&ids=" . $siswa['id_siswa'];
+                                                    $link2 = "?pg=" . $pg . "&ac=jawaban&id=" . $id_mapel . "&ids=" . $siswa['id_siswa'] . "&idn=" . $nilai['id_nilai'];
                                                 else :
                                                     $ket = 'style="display:none"';
                                                     $link = '#';
@@ -238,10 +242,15 @@ defined('APLIKASI') or exit('Anda tidak dizinkan mengakses langsung script ini!'
 
 <?php elseif ($ac == 'jawaban') : ?>
     <?php
-    $idmapel = $_GET['id'];
-
-    $id_siswa = $_GET['ids'];
-    $nilai = mysqli_fetch_array(mysqli_query($koneksi, "SELECT * FROM nilai WHERE id_siswa='$id_siswa' and id_mapel='$idmapel'"));
+    $idmapel = filter_input(INPUT_GET, 'id', FILTER_VALIDATE_INT) ?: 0;
+    $id_siswa = filter_input(INPUT_GET, 'ids', FILTER_VALIDATE_INT) ?: 0;
+    $id_nilai = filter_input(INPUT_GET, 'idn', FILTER_VALIDATE_INT) ?: 0;
+    $sqlNilai = $id_nilai ? " AND id_nilai=$id_nilai" : '';
+    $nilai = mysqli_fetch_array(mysqli_query($koneksi, "SELECT * FROM nilai WHERE id_siswa='$id_siswa' and id_mapel='$idmapel'" . $sqlNilai));
+    if (!$nilai) {
+        echo "<div class='alert alert-warning'>Hasil ujian tidak ditemukan.</div>";
+        return;
+    }
     $mapel = mysqli_fetch_array(mysqli_query($koneksi, "SELECT * FROM mapel where id_mapel='$idmapel'"));
     $siswa = mysqli_fetch_array(mysqli_query($koneksi, "SELECT * FROM siswa WHERE id_siswa='$id_siswa'"));
     ?>
@@ -348,32 +357,6 @@ defined('APLIKASI') or exit('Anda tidak dizinkan mengakses langsung script ini!'
                             </table>
                         <?php } ?>
                         <br>
-                        <!-- <table class='table table-bordered table-striped'>
-							<thead>
-								<tr>
-									<th width='5px'>#</th>
-									<th>Soal Esai</th>
-									<th style='text-align:center'>Hasil</th>
-								</tr>
-							</thead>
-							<tbody>
-								<?php $nilaiex = mysqli_query($koneksi, "SELECT * FROM hasil_jawaban WHERE id_siswa='$id_siswa' and id_mapel='$idmapel' and jenis='2' and id_ujian='$nilai[id_ujian]' ");
-                                $nox = 0; ?>
-								<?php while ($jawabane = mysqli_fetch_array($nilaiex)) : ?>
-									<?php
-                                    $soal = mysqli_fetch_array(mysqli_query($koneksi, "SELECT * FROM soal WHERE id_soal='$jawabane[id_soal]'"));
-                                    $nox++;
-                                    ?>
-									<tr>
-										<td><?= $nox ?></td>
-										<td><?= $soal['soal'] ?>
-											<p><b>jawab : </b><?= $jawabane['esai'] ?></p>
-										</td>
-										<td style='text-align:center'><?= $jawabane['nilai_esai'] ?></td>
-									</tr>
-								<?php endwhile; ?>
-							</tbody>
-						</table> -->
                     </div>
                 </div>
             </div>
@@ -382,6 +365,48 @@ defined('APLIKASI') or exit('Anda tidak dizinkan mengakses langsung script ini!'
 <?php endif; ?>
 <script>
     $('#tablenilaix').dataTable();
+    $('#pulihkan_nilai').on('click', function() {
+        var tombol = $(this);
+        var ids = tombol.data('ids');
+        swal({
+            title: 'Pulihkan ' + ids.length + ' hasil ujian?',
+            text: 'Nilai PG akan dihitung dari jawaban tersimpan. Jawaban esai tetap tersedia untuk dikoreksi.',
+            type: 'warning',
+            showCancelButton: true,
+            confirmButtonText: 'Pulihkan Nilai',
+            cancelButtonText: 'Batal'
+        }).then(function(result) {
+            if (!result.value) return;
+            tombol.prop('disabled', true);
+            $.ajax({
+                url: 'mod_nilai/pulihkan.php',
+                method: 'POST',
+                dataType: 'json',
+                data: {
+                    mapel: tombol.data('mapel'),
+                    kelas: tombol.attr('data-kelas'),
+                    ids: ids,
+                    token: tombol.data('token')
+                }
+            }).done(function(hasil) {
+                var pesan = hasil.dipulihkan + ' hasil dipulihkan.';
+                if (hasil.dilewati) {
+                    pesan += ' ' + hasil.dilewati + ' hasil dilewati karena sudah diproses, masih aktif, atau data soal dan jawaban tidak lengkap.';
+                }
+                swal({
+                    title: 'Pemulihan Selesai',
+                    text: pesan,
+                    type: hasil.dilewati ? 'warning' : 'success'
+                }).then(function() {
+                    window.location.reload();
+                });
+            }).fail(function(xhr) {
+                var pesan = xhr.responseJSON && xhr.responseJSON.pesan;
+                swal('Pemulihan Gagal', pesan || 'Coba muat ulang halaman lalu ulangi pemulihan.', 'error');
+                tombol.prop('disabled', false);
+            });
+        });
+    });
     $(document).on('click', '.ulangnilai', function() {
         var id = $(this).data('id');
         console.log(id);
